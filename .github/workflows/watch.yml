@@ -28,7 +28,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: state
-          key: watch-state-${{ github.run_id }}
+          key: watch-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: watch-state-
 
       - name: 두 서버 확인
@@ -45,7 +45,12 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: state
-          key: watch-state-${{ github.run_id }}
+          key: watch-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Stable public completion evidence for the independent check.
+      - name: External watch completed
+        if: success() && !inputs.test
+        run: echo 'Both host observations completed'
 
       # GitHub turns off scheduled workflows in a public repository after 60 days without activity.
       # A tiny commit every 30 days keeps this one running.
