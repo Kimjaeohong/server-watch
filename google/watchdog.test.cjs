@@ -14,38 +14,15 @@ function script(globals = {}) {
 const t = Date.parse('2026-12-02T03:00:00Z');
 const min = 60000;
 const iso = ms => new Date(ms).toISOString();
-const step = (ms, extra) => ({
-  name: 'External watch completed', status: 'completed', conclusion: 'success',
-  completed_at: iso(ms), ...extra
-});
-const run = (extra = {}) => ({
-  id: 17, run_attempt: 1, path: '.github/workflows/watch.yml',
-  head_branch: 'main', event: 'schedule', status: 'completed', updated_at: iso(t + min),
-  conclusion: 'success', ...extra
-});
-const job = (steps, extra) => ({run_id: 17, run_attempt: 1, name: 'watch', steps, ...extra});
+const receipt = (ms, patch = {}) => ({schema: 1, completed_at: iso(ms).replace('.000Z','Z'), run_id: '17', run_attempt: '1', ...patch});
 const proof = ms => ({key: '17:1', at: ms});
 
-test('only the named completed successful watch step proves a real run', () => {
+test('invalid receipts cannot create proof', () => {
   const s = script();
-  for (const event of ['schedule', 'workflow_dispatch']) {
-    assert.equal(s.eligibleRun_(run({event})), true);
+  for (const patch of [{schema: 2}, {run_id: 17}, {run_attempt: '0'}, {completed_at: null},
+    {completed_at: '2026-02-31T00:00:00Z'}, {completed_at: iso(t + min).replace('.000Z','Z')}]) {
+    assert.throws(() => s.receiptProof_(receipt(t, patch), t));
   }
-  for (const patch of [{head_branch: 'feature'}, {event: 'pull_request'},
-    {path: '.github/workflows/other.yml'}, {status: 'queued'}, {id: 0}, {run_attempt: null}]) {
-    assert.equal(s.eligibleRun_(run(patch)), false);
-  }
-  for (const steps of [[], [step(t, {conclusion: 'skipped'})], [step(t, {conclusion: 'failure'})],
-    [step(t, {status: 'in_progress'})], [step(t, {name: 'External watch completed (test)'})],
-    [step(t, {completed_at: null})], [step(t, {completed_at: 'invalid'})]]) {
-    assert.equal(s.markerProof_(run(), [job(steps)]), null);
-  }
-  for (const patch of [{name: 'test'}, {run_id: 99}, {run_attempt: 2}]) {
-    assert.equal(s.markerProof_(run(), [job([step(t)], patch)]), null);
-  }
-  const p = s.markerProof_(run(), [job([step(t)], {conclusion: 'failure'})]);
-  assert.equal(p.at, t);
-  assert.equal(p.key, '17:1');
 });
 
 test('startup baseline survives empty polls; deadline is exactly 30 minutes', () => {
@@ -94,14 +71,14 @@ test('one incident across cause changes; only fresh post-incident proof can reco
   assert.equal(s.notice_({...st, announced: false}), null);
 });
 
-const root = 'https://api.github.com/repos/Kimjaeohong/server-watch/actions/';
+const root = 'https://raw.githubusercontent.com/Kimjaeohong/server-watch/watch-heartbeat/heartbeat.json';
 function response(body, status = 200, headers = {}) {
   return {getResponseCode: () => status, getContentText: () => JSON.stringify(body),
     getAllHeaders: () => headers};
 }
 function harness() {
   const data = {WATCH_BOT_TOKEN: '12345:fixture-only', WATCH_CHAT_ID: '-100123'};
-  const h = {now: t, busy: false, triggers: [], interval: null, runs: [], jobs: {},
+  const h = {now: t, busy: false, triggers: [], interval: null, receipt: null,
     reads: [], messages: [], telegram: () => response({ok: true,
       result: {message_id: 1, chat: {id: -100123}}})};
   const props = {getProperty: k => data[k] ?? null,
@@ -124,18 +101,9 @@ function harness() {
         return h.telegram();
       }
       h.reads.push(url);
-      if (url.startsWith(root + 'workflows/watch.yml/runs?')) {
-        const q = new URL(url).searchParams;
-        assert.equal(q.get('branch'), 'main');
-        assert.equal(q.get('status'), 'completed');
-        if (h.listError) return h.listError();
-        return response({total_count: h.runs.length, workflow_runs: h.runs});
-      }
-      const match = url.startsWith(root) &&
-        /^runs\/(\d+)\/attempts\/(\d+)\/jobs\?/.exec(url.slice(root.length));
-      assert.ok(match, 'expected an attempt-scoped jobs request');
-      const jobs = h.jobs[match[1] + ':' + match[2]];
-      return response({total_count: jobs.length, jobs});
+      assert.equal(url.split('?')[0], root);
+      if (h.listError) return h.listError();
+      return h.receipt ? response(h.receipt) : response({}, 404);
     }}});
   h.state = () => JSON.parse(data.WATCHDOG_STATE_V1);
   h.tick = n => { h.now = t + n * min; h.s.checkExternalWatch(); };
@@ -156,62 +124,30 @@ test('install once, preserve baseline, skip overlapping tick, no installation tr
   assert.equal(h.reads.length + h.messages.length, 0);
 });
 
-test('recurrent polling caches final attempts, skips manual test, checks real dispatch/rerun', () => {
-  const h = harness();
-  h.install();
-  h.runs = [run({id: 18, event: 'workflow_dispatch'}), run({event: 'workflow_dispatch'})];
-  h.jobs['18:1'] = [job([step(t + min, {conclusion: 'skipped'})], {run_id: 18})];
-  h.jobs['17:1'] = [job([step(t + min)])];
-  h.tick(5);
+test('one raw GET per tick; legacy API backoff does not suppress the new reader', () => {
+  const h = harness(); h.install();
+  const old = h.state(); old.retryAt = t + 60 * min;
+  h.s.saveState_(h.s.PropertiesService.getScriptProperties(), old);
+  h.receipt = receipt(t + min);
+  h.tick(5); h.tick(10);
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.state().proof.at, t + min);
   assert.equal(h.state().proof.key, '17:1');
-  assert.equal(h.reads.length, 3);
-  h.tick(10);
-  assert.equal(h.reads.length, 4);
-  h.runs = [run({run_attempt: 2, updated_at: iso(t + 14 * min)})];
-  h.jobs['17:2'] = [job([step(t + 13 * min)], {run_attempt: 2})];
-  h.tick(15);
+  h.receipt = receipt(t + 13 * min, {run_attempt:'2'}); h.tick(15);
+  assert.equal(h.state().proof.key, '17:2');
   assert.equal(h.state().proof.at, t + 13 * min);
   assert.equal(h.messages.length, 0);
 });
 
-test('backlog costs at most two jobs per tick and unchecked candidates are revisited', () => {
-  const h = harness();
-  h.install();
-  h.runs = [19, 18, 17].map(id => run({id}));
-  for (const id of [19, 18]) h.jobs[id + ':1'] = [job([], {run_id: id})];
-  h.jobs['17:1'] = [job([step(t + min)])];
-  h.tick(5);
-  assert.equal(h.reads.length, 3);
-  assert.equal(h.state().api, 'incomplete');
-  h.tick(10);
-  assert.equal(h.reads.length, 5);
-  assert.equal(h.state().proof.key, '17:1');
-});
-
-test('quota backoff still evaluates deadline; API restoration is not proof; one recovery', () => {
-  const h = harness();
-  h.install();
-  h.listError = () => response({}, 403, {'X-RateLimit-Remaining': '0',
-    'X-RateLimit-Reset': String((t + 40 * min) / 1000)});
-  h.tick(5);
-  h.tick(30);
-  h.tick(35);
-  assert.equal(h.reads.length, 1);
-  assert.equal(h.state().api, 'quota');
+test('old or missing files do not reset the clock; only a new receipt resolves an incident', () => {
+  const h = harness(); h.install(); h.tick(30);
+  assert.equal(h.state().api, 'no_record');
   assert.equal(h.messages.length, 1);
-  assert.match(h.messages[0], /API.*한도/);
-  h.listError = null;
-  h.runs = [run({updated_at: iso(t + 39 * min)})];
-  h.jobs['17:1'] = [job([step(t + 26 * min)])];
-  h.tick(40);
+  h.receipt = receipt(t + 26 * min); h.tick(40);
   assert.equal(h.messages.length, 1);
-  h.runs = [run({id: 19, updated_at: iso(t + 42 * min)})];
-  h.jobs['19:1'] = [job([step(t + 41 * min)], {run_id: 19})];
-  h.tick(45);
-  h.tick(50);
+  h.receipt = receipt(t + 41 * min, {run_id:'19'}); h.tick(45); h.tick(50);
   assert.equal(h.messages.length, 2);
   assert.match(h.messages[1], /복구/);
-  assert.equal(h.state().announced, false);
 });
 
 test('GitHub HTTP, payload and transport failures are not evidence of missing runs', () => {
@@ -222,7 +158,7 @@ test('GitHub HTTP, payload and transport failures are not evidence of missing ru
     h.listError = fail;
     h.tick(30);
     assert.equal(h.state().api, 'unavailable');
-    assert.match(h.messages[0], /API/);
+    assert.match(h.messages[0], /기록/);
     assert.doesNotMatch(h.messages[0], /sensitive details/);
   }
 });
@@ -252,8 +188,7 @@ test('do not retry a failed recovery after its evidence expires', () => {
   const h = harness();
   h.install();
   h.tick(30);
-  h.runs = [run({updated_at: iso(t + 35 * min)})];
-  h.jobs['17:1'] = [job([step(t + 34 * min)])];
+  h.receipt = receipt(t + 34 * min);
   const accept = h.telegram;
   h.telegram = () => response({ok: false});
   assert.throws(() => h.tick(35), /delivery not confirmed/);
@@ -263,8 +198,7 @@ test('do not retry a failed recovery after its evidence expires', () => {
   h.tick(65);
   assert.equal(h.messages.length, 2);
   assert.equal(h.state().since, t + 65 * min);
-  h.runs = [run({id: 22, updated_at: iso(t + 67 * min)})];
-  h.jobs['22:1'] = [job([step(t + 66 * min)], {run_id: 22})];
+  h.receipt = receipt(t + 66 * min, {run_id:'22'});
   h.tick(70);
   h.tick(75);
   assert.equal(h.messages.length, 3);

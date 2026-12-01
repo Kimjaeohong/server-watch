@@ -11,7 +11,7 @@ on:
         default: false
 
 permissions:
-  contents: write              # only for the keepalive commit below
+  contents: write              # publish receipts and keep main alive
 
 concurrency:
   group: watch
@@ -49,8 +49,10 @@ jobs:
 
       # Stable public completion evidence for the independent check.
       - name: External watch completed
-        if: success() && !inputs.test
-        run: echo 'Both host observations completed'
+        if: success() && !inputs.test && github.ref == 'refs/heads/main'
+        env:
+          WATCH_TEST: ${{ inputs.test && 'true' || 'false' }}
+        run: python3 publish_heartbeat.py
 
       # GitHub turns off scheduled workflows in a public repository after 60 days without activity.
       # A tiny commit every 30 days keeps this one running.
