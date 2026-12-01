@@ -8,6 +8,6 @@ GitHub Actions에 10분 간격으로 예약한 SSH 응답 점검입니다. 실�
 - 서버 주소와 텔레그램 봇 정보는 저장소 비밀값(`HOST_A`, `HOST_B`, `WATCH_BOT_TOKEN`, `WATCH_CHAT_ID`)에만 있습니다.
 - 확인은 접속 포트를 열어 인사말(banner)만 읽고 닫습니다. 로그인은 하지 않습니다.
 - 매주 월요일 오전 9시 이후 두 서버가 모두 응답하면 주간 정상 메시지를 보냅니다.
-- 독립 감시는 실제 점검이 끝난 `External watch completed` 단계를 기준으로 합니다. 시험 알림은 실행 증거로 쓰지 않습니다.
+- [독립 Google 감시 설정](google/README.md): 실제 점검이 끝난 `External watch completed` 단계를 기준으로 합니다. 시험 알림은 실행 증거로 쓰지 않습니다. GitHub에 코드를 올리는 것만으로 Google 타이머가 설치되지는 않습니다.
 - 공개 저장소는 60일 동안 활동이 없으면 예약 실행이 꺼지므로, 30일마다 `.keepalive` 파일을 커밋합니다.
 - 시험: Actions → 외부 서버 감시 → Run workflow → "시험 알림만 보내기".
