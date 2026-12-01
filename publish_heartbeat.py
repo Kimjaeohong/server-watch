@@ -23,11 +23,19 @@ def main():
     if not re.fullmatch(r"[1-9][0-9]{0,19}", run) or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt):
         raise SystemExit("Invalid attempt identity.")
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    receipt = json.dumps(dict(schema=1, completed_at=stamp, run_id=run, run_attempt=attempt))
+    current = dict(schema=1, completed_at=stamp, run_id=run, run_attempt=attempt)
+    recent = []
     parents = []
     if git("ls-remote", "--heads", "origin", REF):
         git("fetch", "--no-tags", "--depth=1", "origin", REF)
         parents = ["-p", git("rev-parse", "FETCH_HEAD")]
+        prior = json.loads(git("show", "FETCH_HEAD:heartbeat.json"))
+        for item in [prior, *prior.get("recent", [])][:8]:
+            if (item.get("schema") == 1 and re.fullmatch(r"[1-9][0-9]{0,19}", str(item.get("run_id", "")))
+                    and re.fullmatch(r"[1-9][0-9]{0,8}", str(item.get("run_attempt", "")))
+                    and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", str(item.get("completed_at", "")))):
+                recent.append({k: item[k] for k in current})
+    receipt = json.dumps(dict(current, recent=recent))
     # Independent of HEAD and the index. A racing push fails instead of overwriting.
     blob = git("hash-object", "-w", "--stdin", data=receipt + "\n")
     tree = git("mktree", data=f"100644 blob {blob}\theartbeat.json\n")

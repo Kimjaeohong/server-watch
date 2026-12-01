@@ -1,10 +1,15 @@
 name: 외부 서버 감시
+run-name: ${{ inputs.google_slot && format('Google watch {0}', inputs.google_slot) || '외부 서버 감시' }}
 
 on:
   schedule:
     - cron: "*/10 * * * *"     # GitHub may start scheduled runs a few minutes late
   workflow_dispatch:
     inputs:
+      google_slot:
+        description: "Google 10분 구간 (자동 생성)"
+        type: string
+        required: false
       test:
         description: "시험 알림만 보내기"
         type: boolean
@@ -19,6 +24,7 @@ concurrency:
 
 jobs:
   watch:
+    if: github.event_name != 'schedule' || vars.WATCH_GOOGLE_PRIMARY != 'true'
     runs-on: ubuntu-latest     # must be GitHub's machine: the point is to watch from outside Oracle
     timeout-minutes: 5
     steps:

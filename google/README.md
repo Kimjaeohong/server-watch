@@ -1,17 +1,18 @@
-# 외부 감시 자체를 점검하는 Google 타이머
+# Google이 시작하는 외부 서버 감시
 
-GitHub의 실제 서버 점검과 상태 처리가 성공하면 `main`의 `watch.yml`이 [별도 브랜치의 heartbeat.json](https://raw.githubusercontent.com/Kimjaeohong/server-watch/watch-heartbeat/heartbeat.json)을 갱신합니다. 예약 또는 시험이 아닌 수동 실행만 기록합니다. 파일은 형식 버전, UTC 완료 시각, 실행 번호, 시도 번호뿐입니다. 서버 주소·응답 여부·텔레그램 정보는 공개하지 않습니다. 이 기록은 감시가 돌았다는 뜻이지 서버가 정상이라는 뜻은 아닙니다.
+독립형 Google Apps Script의 `checkExternalWatch` 5분 트리거 **하나**가 동작합니다. 공개 완료 파일을 매 주기 한 번 읽고, `WATCH_GITHUB_PAT` 설정 뒤에는 10분 구간당 최대 한 번 `watch.yml`을 `main`에서 실제 모드로 요청합니다. 트리거 지연·정지 시 누락된 구간을 몰아서 호출하지 않습니다. 점검은 GitHub에서 수행하며 서버 응답·Telegram 경보·캐시 규칙은 그대로입니다.
 
-## 설치 및 업데이트
+## 설정과 전환
 
-1. Google 독립형 Apps Script(V8)에 [Code.gs](Code.gs)를 넣고 저장합니다. GitHub 커밋만으로 Google 프로젝트가 업데이트되지는 않습니다.
-2. 최초 설치 시 스크립트 속성에 `WATCH_BOT_TOKEN`과 숫자형 `WATCH_CHAT_ID`를 저장하고 `installExternalWatch`를 한 번 실행해 승인합니다. 웹 앱 배포나 GitHub 토큰은 필요 없습니다.
-3. 업데이트는 같은 프로젝트의 기존 소스만 교체합니다. 기존 5분 트리거, 속성, 알림 이력, 마지막 확인 시각은 유지합니다. 다른 계정에서 중복 설치하지 마세요.
+1. 기존 프로젝트에 [Code.gs](Code.gs)를 저장합니다. 최초 설치만 `installExternalWatch`를 실행합니다. 동일 프로젝트 업데이트에는 재설치나 웹 앱 배포가 필요 없습니다. 기존 `WATCH_BOT_TOKEN`, `WATCH_CHAT_ID`를 유지합니다.
+2. 사용자가 GitHub에서 만료일이 있는 **fine-grained PAT**를 만듭니다. Resource owner: Kimjaeohong, Only select repositories: **server-watch만**, Repository permissions: **Actions: Read and write** 및 기본 Metadata read. Contents 쓰기, 조직 권한, 다른 저장소는 선택하지 않습니다. 이 권한은 해당 저장소의 Actions를 관리할 수 있으므로 Apps Script 편집자도 제한합니다.
+3. Apps Script → 프로젝트 설정 → 스크립트 속성 → `WATCH_GITHUB_PAT`에 직접 넣습니다. 코드·채팅·로그에는 넣지 않습니다. 토큰이 없으면 처음에는 기존 읽기 전용 모드로 남습니다. 한 번 활성화한 뒤에는 토큰을 빼도 임의 실행을 정상으로 인정하지 않습니다.
+4. 실제 자동 요청의 `lastRequest.id`와 `lastMatched.id` 및 해당 요청의 `attempt`, `lastProof`를 [공개 완료 기록](https://raw.githubusercontent.com/Kimjaeohong/server-watch/watch-heartbeat/heartbeat.json) 및 Actions 실행과 대조합니다. Actions에서 같은 `Google watch <slot>` 실행이 하나인지 확인합니다. 첫 대조가 끝나면 저장소 Actions **변수** `WATCH_GOOGLE_PRIMARY=true`로 설정해 GitHub 예약 실행의 실제 점검을 건너뜁니다. 수동 실행은 그대로 가능합니다.
+5. 긴급 복귀는 이 변수를 먼저 false로 바꿔 GitHub 예약을 복구하고 Google 프로젝트를 이전 읽기 전용 코드로 복원합니다. 토큰 삭제만으로는 읽기 전용 모드로 자동 복귀하지 않습니다. 토큰 교체는 같은 속성 하나만 갱신합니다.
 
-## 동작 및 검증
+## 중복 방지와 알림
 
-- 5분마다 공개 파일만 한 번 읽습니다(정상 일정 기준 하루 288회). Actions API, jobs 목록, Oracle 조회는 하지 않습니다. 5분 단위 URL을 사용해 이전 주기의 캐시를 재사용하지 않습니다.
-- 누락 기준은 마지막으로 인정한 완료 시각(아직 없으면 설치 시각)부터 30분입니다. 조회 자체의 성공이나 동일 기록은 시간을 연장하지 않습니다. 미래·손상된 기록은 무효입니다. 알림 후에는 누락 판정 뒤에 완료된 새 기록으로만 복구됩니다.
-- Telegram은 상태 전환 시에만 보냅니다. 파일 미생성, 조회 한도, 읽기·검증 실패는 서버 장애와 구분합니다. Telegram이 수락한 메시지 번호와 대상 채팅을 확인하며, 전송 실패는 다음 주기에 재시도합니다.
-- 운영 대조: `External watch completed` 단계가 출력한 JSON의 `completed_at`, `run_id:run_attempt`를 파일 및 `externalWatchStatus` 로그의 `lastProof`, `attempt`와 비교합니다. 상태 조회 함수는 읽기 전용입니다.
-- 로컬 테스트: `node --test google/watchdog.test.cjs`, `python -B -m unittest discover`. 유료 API나 상시 구동 PC는 필요하지 않습니다. Google 트리거, GitHub 호스팅, Telegram 자체 장애까지 전달을 보장하지는 않습니다.
+- 잠금 안에서 구간을 영구 기록한 **다음** GitHub로 POST합니다. 모호한 응답, 프로세스 중단, 재실행에도 같은 구간의 POST를 반복하지 않습니다. 요청 유실 가능성과 중복 방지는 구분합니다. 401/403/404/422 및 실행 번호 미수신은 민감한 응답 내용 없이 구분해 알립니다.
+- 실제 예약 및 수동 실행(시험 모드 제외)만 완료를 발행합니다. 파일에는 최근 기록 최대 8개도 포함됩니다. Google은 요청한 ID의 최초 시도와 30분 이내 완료 시각만 인정합니다. 다른 실행이나 오래된 파일은 누락 시간을 연장하지 않습니다. 요청이 접수됐다는 사실은 서버 정상이나 완료를 뜻하지 않습니다.
+- 정상 시 Telegram 정기 메시지는 없습니다. 30분간 완료 기록 미확인 또는 특정 요청 미확인은 서버 장애와 구분합니다. Google 자체가 꺼지면 이 경로의 요청·알림 모두 멈출 수 있습니다.
+- 검증: `node --test google/watchdog.test.cjs`, `python -B -m unittest discover`. 운영 점검은 `externalWatchStatus`로 숫자·시각·상태만 읽습니다. 토큰이나 인증 헤더는 출력하지 않습니다.

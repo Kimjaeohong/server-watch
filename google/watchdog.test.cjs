@@ -81,6 +81,9 @@ function harness() {
   const h = {now: t, busy: false, triggers: [], interval: null, receipt: null,
     reads: [], messages: [], telegram: () => response({ok: true,
       result: {message_id: 1, chat: {id: -100123}}})};
+  h.enable = () => { data.WATCH_GITHUB_PAT = 'fixture-only'; };
+  h.posts = [];
+  h.post = () => response({workflow_run_id: 100 + h.posts.length});
   const props = {getProperty: k => data[k] ?? null,
     setProperty: (k, v) => { data[k] = v; }};
   class Clock extends Date { static now() { return h.now; } }
@@ -100,6 +103,14 @@ function harness() {
         h.messages.push(body.text);
         return h.telegram();
       }
+      if (options.method === 'post') {
+        assert.equal(url, 'https://api.github.com/repos/Kimjaeohong/server-watch/actions/workflows/watch.yml/dispatches');
+        assert.equal(options.headers.Authorization, 'Bearer fixture-only');
+        assert.equal(options.headers['X-GitHub-Api-Version'], '2026-03-10');
+        h.posts.push(JSON.parse(options.payload));
+        return h.post();
+      }
+      assert.equal(options.headers?.Authorization, undefined);
       h.reads.push(url);
       assert.equal(url.split('?')[0], root);
       if (h.listError) return h.listError();
@@ -111,6 +122,53 @@ function harness() {
   return h;
 }
 
+test('one post per slot including repeated ticks, only its first attempt counts', () => {
+  const h = harness(); h.install(); h.enable(); h.tick(0); h.tick(0); h.tick(5);
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(h.posts[0], {ref:'main', inputs:{test:false, google_slot:String(t/600000)}});
+  h.receipt = receipt(t + min, {run_id:'999'}); h.tick(5);
+  assert.equal(h.state().proof, null);
+  h.receipt = receipt(t + min, {run_id:'101',run_attempt:'2'}); h.tick(5);
+  assert.equal(h.state().proof, null);
+  h.receipt = receipt(t + min, {run_id:'101'}); h.tick(5); h.tick(10);
+  assert.equal(h.state().proof.key, '101:1');
+  assert.equal(h.state().dispatch.matched.id,'101');
+  assert.equal(h.posts.length,2);
+  assert.equal(h.state().dispatch.pending.length,1);
+});
+
+test('ambiguous or rejected POST is reserved before transport and never leaks response', () => {
+  for (const code of [0,204,401,403,404,422]) {
+    const h = harness(); h.install(); h.enable();
+    h.post = () => {
+      assert.ok(Number.isInteger(h.state().dispatch.slot));
+      if (!code) throw new Error('fixture-only');
+      return response({message:'fixture-only'},code);
+    };
+    h.tick(0); h.tick(5);
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.messages.length, 1);
+    assert.doesNotMatch(JSON.stringify([h.state(), h.messages]), /fixture-only/);
+    assert.equal(h.state().dispatch.pending.length,0);
+  }
+});
+
+test('a newer foreign receipt does not hide an earlier Google receipt', () => {
+  const h = harness(); h.install(); h.enable(); h.tick(0); h.tick(10);
+  h.receipt = receipt(t+14*min, {run_id:'888', recent:[receipt(t+min,{run_id:'101'}),receipt(t+12*min,{run_id:'102'})]});
+  h.tick(15);
+  assert.equal(h.state().dispatch.pending.length,0);
+  assert.equal(h.state().dispatch.matched.id,'102');
+});
+
+test('overdue accepted request is reported once even when other requested runs keep completing', () => {
+  const h = harness(); h.install(); h.enable(); h.tick(0); h.tick(10);
+  h.receipt = receipt(t+11*min,{run_id:'102'}); h.tick(15); h.tick(20);
+  h.receipt = receipt(t+21*min,{run_id:'103'}); h.tick(25); h.tick(30); h.tick(35);
+  assert.equal(h.state().dispatch.timeout.id, '101');
+  assert.equal(h.state().since, null);
+  assert.equal(h.messages.filter(m=>m.includes('101')).length, 1);
+});
 test('install once, preserve baseline, skip overlapping tick, no installation traffic', () => {
   const h = harness();
   h.install();
