@@ -3,6 +3,7 @@ const EXPIRY_MS = 30 * 60 * 1000;
 const RECEIPT_URL = 'https://raw.githubusercontent.com/Kimjaeohong/server-watch/watch-heartbeat/heartbeat.json';
 const STATE_KEY = 'WATCHDOG_STATE_V1';
 const SLOT_MS = 10 * 60 * 1000;
+const RECHECK_MS = 5 * 60 * 1000;
 const DISPATCH_URL = 'https://api.github.com/repos/Kimjaeohong/server-watch/actions/workflows/watch.yml/dispatches';
 
 function installExternalWatch() {
@@ -58,7 +59,9 @@ function externalWatchStatus() {
     missingNoticeConfirmed: s.announced, dispatchStatus: s.dispatch ? s.dispatch.status :
       (props.getProperty('WATCH_GITHUB_PAT') ? 'waiting_for_first_tick' : 'waiting_for_token'),
     lastRequest: s.dispatch && s.dispatch.request, lastMatched: s.dispatch && s.dispatch.matched,
-    pendingCount: s.dispatch && s.dispatch.pending.length, lastTimeout: s.dispatch && s.dispatch.timeout}));
+    pendingCount: s.dispatch && s.dispatch.pending.length, lastTimeout: s.dispatch && s.dispatch.timeout,
+    uncertainCount: s.dispatch ? (s.dispatch.uncertain || []).length : 0,
+    lastRecheck: s.dispatch && s.dispatch.lastRecheck}));
 }
 
 function readState_(props) {
@@ -133,6 +136,25 @@ function poll_(now) {
 
 function dispatchTick_(props, state, observation, now, token) {
   const d = state.dispatch || (state.dispatch = {slot: -1, pending: [], status: 'waiting'});
+  if (!d.uncertain) d.uncertain = [];
+  for (const req of d.uncertain.slice()) {
+    req.absent = false; // Notifications must use this tick's successful read, not a cached absence.
+    if (now - req.at >= EXPIRY_MS) {
+      d.uncertain = d.uncertain.filter(v => v !== req);
+      continue; // No trustworthy retrospective verdict; keep the independent 30-minute alarm.
+    }
+    if (now - req.at < RECHECK_MS || !token) continue;
+    const outcome = lookupSlot_(token, req, now);
+    d.lastRecheck = {slot:req.slot, at:now, result:outcome.result};
+    req.absent = outcome.result === 'absent';
+    if (outcome.result === 'found') {
+      const recovered = {slot:req.slot, at:req.at, id:outcome.id};
+      d.pending.push(recovered);
+      if (!d.request || req.slot >= d.request.slot) d.request = recovered;
+      if (req.slot === d.slot) d.status = 'accepted';
+      d.uncertain = d.uncertain.filter(v => v !== req);
+    }
+  }
   let newest = null;
   for (const req of d.pending.slice()) {
     const hit = (observation.proofs || []).find(p => p.key === req.id + ':1' &&
@@ -152,17 +174,44 @@ function dispatchTick_(props, state, observation, now, token) {
   if (slot <= d.slot) return newest;
   d.slot = slot;
   d.status = 'unknown_response';
+  const reserved = {slot:slot, at:now};
+  if (token) d.uncertain.push(reserved);
   // Reserve durably BEFORE the POST: a timeout/crash cannot produce a second POST this slot.
   saveState_(props, state);
   if (!token) { d.status = 'missing_token'; return newest; }
   const res = requestRun_(token, slot);
   d.status = res.status;
+  if (res.status !== 'unknown_response') d.uncertain = d.uncertain.filter(v => v !== reserved);
   if (res.id) {
     d.request = {id: res.id, at: now, slot: slot};
     d.pending.push(d.request);
   }
   saveState_(props, state);
   return newest;
+}
+
+function lookupSlot_(token, req, now) {
+  const unknown = {result:'unverified'};
+  try {
+    const iso = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const range = iso(req.slot * SLOT_MS) + '..' + iso(now);
+    const url = DISPATCH_URL.replace(/\/dispatches$/, '/runs') +
+      '?branch=main&event=workflow_dispatch&per_page=100&created=' + encodeURIComponent(range);
+    const r = UrlFetchApp.fetch(url, {method:'get', followRedirects:false, muteHttpExceptions:true,
+      headers:{Accept:'application/vnd.github+json', Authorization:'Bearer ' + token,
+        'X-GitHub-Api-Version':'2026-03-10'}});
+    if (r.getResponseCode() !== 200) return unknown;
+    const body = JSON.parse(r.getContentText()), runs = body.workflow_runs;
+    if (!Array.isArray(runs) || body.total_count !== runs.length ||
+        !runs.every(v => v && v.event === 'workflow_dispatch' && v.head_branch === 'main' &&
+          typeof v.display_title === 'string' && Number.isSafeInteger(v.id) && v.id > 0 &&
+          Number.isFinite(Date.parse(v.created_at)))) return unknown;
+    const hits = runs.filter(v => v.display_title === 'Google watch ' + req.slot);
+    if (!hits.length) return {result:'absent'};
+    if (hits.length !== 1 || Date.parse(hits[0].created_at) < Math.floor(req.at/1000)*1000 ||
+        Date.parse(hits[0].created_at) > now) return unknown;
+    return {result:'found', id:String(hits[0].id)};
+  } catch (_) { return unknown; }
 }
 
 function requestRun_(token, slot) {
@@ -172,7 +221,7 @@ function requestRun_(token, slot) {
         Authorization:'Bearer ' + token, 'X-GitHub-Api-Version':'2026-03-10'},
       payload: JSON.stringify({ref:'main', inputs:{test:false, google_slot:String(slot)}})});
     const code = r.getResponseCode();
-    if (code !== 200) return {status: code === 204 ? 'unknown_response' : 'http_' + code};
+    if (code !== 200) return {status: code === 204 || code === 408 || code >= 500 ? 'unknown_response' : 'http_' + code};
     const id = JSON.parse(r.getContentText()).workflow_run_id;
     return Number.isSafeInteger(id) && id > 0 ? {status:'accepted', id:String(id)} : {status:'unknown_response'};
   } catch (_) {
@@ -185,13 +234,22 @@ function reportDispatch_(props, state) {
   const d = state.dispatch;
   const errors = {http_401:'토큰 인증 실패 또는 만료', http_403:'권한 또는 호출 한도 확인 필요',
     http_404:'저장소·워크플로 또는 접근 권한 확인 필요', http_422:'실행 입력 또는 브랜치 오류',
-    missing_token:'토큰 속성 없음', unknown_response:'실행 번호를 받지 못함 (같은 구간 재요청 안 함)'};
-  const err = d.status !== 'accepted' ? d.status : null;
+    missing_token:'토큰 속성 없음'};
+  const err = d.status !== 'accepted' && d.status !== 'unknown_response' ? d.status : null;
   if (err && d.warned !== err) {
     sendNotice_(props, '[외부 감시 요청 · Google] ' + (errors[err] || '요청 실패') + ' (' + err + ')');
     d.warned = err;
   } else if (!err) {
     d.warned = null;
+  }
+  for (const req of d.uncertain.filter(v => v.absent)) {
+    if (!state.announced) {
+      const kst = new Date(req.slot * SLOT_MS + 9*60*60*1000).toISOString().slice(0,16).replace('T',' ');
+      sendNotice_(props, '[외부 감시 점검 · Google] ' + kst + ' KST 시작 구간: 10분 점검 1회 누락. ' +
+        '재조회 시 해당 GitHub 실행이 없었습니다. 서버 장애를 뜻하지 않습니다.');
+    }
+    d.uncertain = d.uncertain.filter(v => v !== req);
+    saveState_(props, state);
   }
   if (d.timeout && d.timeout.at !== d.timeoutNotified) {
     // The main incident alert already covers a sustained outage.

@@ -83,6 +83,8 @@ function harness() {
       result: {message_id: 1, chat: {id: -100123}}})};
   h.enable = () => { data.WATCH_GITHUB_PAT = 'fixture-only'; };
   h.posts = [];
+  h.slotReads = [];
+  h.lookup = () => response({total_count:0, workflow_runs:[]});
   h.post = () => response({workflow_run_id: 100 + h.posts.length});
   const props = {getProperty: k => data[k] ?? null,
     setProperty: (k, v) => { data[k] = v; }};
@@ -109,6 +111,15 @@ function harness() {
         assert.equal(options.headers['X-GitHub-Api-Version'], '2026-03-10');
         h.posts.push(JSON.parse(options.payload));
         return h.post();
+      }
+      if (url.startsWith('https://api.github.com/repos/Kimjaeohong/server-watch/actions/workflows/watch.yml/runs?')) {
+        assert.equal(options.method, 'get');
+        const q = new URL(url).searchParams;
+        assert.equal(q.get('branch'), 'main');
+        assert.equal(q.get('event'), 'workflow_dispatch');
+        assert.match(q.get('created'), /Z\.\.\d{4}-/);
+        h.slotReads.push(url);
+        return h.lookup();
       }
       assert.equal(options.headers?.Authorization, undefined);
       h.reads.push(url);
@@ -153,6 +164,51 @@ test('ambiguous or rejected POST is reserved before transport and never leaks re
   }
 });
 
+const slot = Math.floor(t / 600000);
+const taggedRun = (patch = {}) => ({id:71, head_branch:'main', event:'workflow_dispatch',
+  created_at:iso(t).replace('.000Z','Z'), display_title:'Google watch ' + slot, ...patch});
+const list = (...runs) => response({total_count:runs.length, workflow_runs:runs});
+function ambiguous() {
+  const h = harness(); h.install(); h.enable(); h.post = () => response({},204);
+  h.tick(0); h.tick(4.9);
+  assert.equal(h.posts.length,1);
+  assert.equal(h.messages.length,0);
+  assert.equal(h.slotReads.length,0);
+  return h;
+}
+test('lost response is silent and exact run with receipt restores proof without another POST', () => {
+  const h = ambiguous();
+  h.lookup=()=>list(taggedRun());
+  h.receipt=receipt(t+min,{run_id:'71'});
+  h.tick(5); h.tick(6);
+  assert.equal(h.posts.length,1); assert.equal(h.slotReads.length,1);
+  assert.equal(h.messages.length,0); assert.equal(h.state().proof.key,'71:1');
+});
+test('found run without a receipt is pending, never proof of successful monitoring', () => {
+  const h=ambiguous(); h.lookup=()=>list(taggedRun()); h.tick(5);
+  assert.equal(h.messages.length,0); assert.equal(h.state().proof,null);
+  assert.equal(h.state().dispatch.pending[0].id,'71');
+});
+test('confirmed absence across a slot rollover alerts once; unrelated run is not evidence', () => {
+  const h=ambiguous(); h.lookup=()=>list(taggedRun({display_title:'Google watch '+(slot+1)}));
+  h.post=()=>response({workflow_run_id:72}); h.tick(10); h.tick(15);
+  assert.equal(h.messages.length,1); assert.match(h.messages[0],/10분 점검 1회 누락/);
+  assert.match(h.messages[0],/12:00/); assert.doesNotMatch(h.messages[0],/unknown_response/);
+  assert.equal(h.posts.length,2); assert.equal(h.state().proof,null);
+});
+test('failed, truncated, malformed or nonunique lookup is not proof of absence; later tick can resolve', () => {
+  for(const bad of [()=>response({},503),()=>{throw Error('private');},()=>response({}),
+      ()=>response({total_count:1,workflow_runs:[]}),()=>list({}),()=>list(taggedRun(),taggedRun({id:72}))]) {
+    const h=ambiguous(); h.lookup=bad; h.tick(5);
+    assert.equal(h.messages.length,0); assert.equal(h.state().proof,null);
+    h.post=()=>response({workflow_run_id:72}); h.lookup=()=>list(taggedRun()); h.tick(10);
+    assert.equal(h.messages.length,0); assert.equal(h.state().dispatch.pending[0].id,'71');
+  }
+});
+test('definitive authorization errors still alert immediately', () => {
+  const h=harness();h.install();h.enable();h.post=()=>response({},403);h.tick(0);
+  assert.equal(h.messages.length,1);assert.match(h.messages[0],/http_403/);assert.equal(h.slotReads.length,0);
+});
 test('a newer foreign receipt does not hide an earlier Google receipt', () => {
   const h = harness(); h.install(); h.enable(); h.tick(0); h.tick(10);
   h.receipt = receipt(t+14*min, {run_id:'888', recent:[receipt(t+min,{run_id:'101'}),receipt(t+12*min,{run_id:'102'})]});
